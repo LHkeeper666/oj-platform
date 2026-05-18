@@ -2,7 +2,9 @@ package com.oj.platform.module.judge.sandbox;
 
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.command.CreateContainerResponse;
+import com.github.dockerjava.api.command.ExecCreateCmdResponse;
 import com.github.dockerjava.api.model.*;
+import com.github.dockerjava.core.command.ExecStartResultCallback;
 import com.oj.platform.module.judge.dto.JudgeResult;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -10,7 +12,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 
-import java.io.*;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -30,34 +33,83 @@ public class SandboxService {
     @Value("${judge.docker.memory-limit:512m}")
     private String memoryLimit;
 
+    @Value("${judge.docker.pool.enabled:true}")
+    private boolean poolEnabled;
+
     private final DockerClient dockerClient;
+    private final ContainerPool containerPool;
 
     public JudgeResult execute(String language, String code, String image,
                                 int timeLimitMs, List<String[]> testCases) {
+        if (poolEnabled) {
+            return executeWithPool(language, code, image, timeLimitMs, testCases);
+        }
+        return executeStandalone(language, code, image, timeLimitMs, testCases);
+    }
+
+    // ---- pool-based execution ----
+
+    private JudgeResult executeWithPool(String language, String code, String image,
+                                         int timeLimitMs, List<String[]> testCases) {
+        PooledContainer container = null;
+        try {
+            container = containerPool.borrow(language);
+            Path workspace = containerPool.getWorkspace(container.getContainerId());
+
+            writeJudgeFiles(workspace, language, code, testCases);
+
+            ExecCreateCmdResponse exec = dockerClient.execCreateCmd(container.getContainerId())
+                    .withCmd("/bin/sh", "/judge/run.sh")
+                    .withAttachStdout(true)
+                    .withAttachStderr(true)
+                    .exec();
+
+            ByteArrayOutputStream stdout = new ByteArrayOutputStream();
+            ByteArrayOutputStream stderr = new ByteArrayOutputStream();
+            try {
+                dockerClient.execStartCmd(exec.getId())
+                        .exec(new ExecStartResultCallback(stdout, stderr))
+                        .awaitCompletion(timeLimitMs + 5000, TimeUnit.MILLISECONDS);
+            } catch (Exception e) {
+                // Timeout — kill leftover user processes, mark container unhealthy
+                try {
+                    dockerClient.execCreateCmd(container.getContainerId())
+                            .withCmd("/bin/sh", "-c", "kill -9 $(ps aux | awk '{print $2}' | tail -n +2) 2>/dev/null")
+                            .exec();
+                } catch (Exception ignored) {}
+                container.markUnhealthy();
+                JudgeResult r = buildResult(null, "TLE", 0, 0, "Time Limit Exceeded", null);
+                r.setCompileOutput(stderr.toString());
+                return r;
+            }
+
+            JudgeResult result = parseResults(workspace, testCases.size());
+            if (stderr.size() > 0) {
+                result.setCompileOutput(stderr.toString());
+            }
+            return result;
+
+        } catch (Exception e) {
+            log.error("Judge execution error (pool)", e);
+            return buildResult(null, "SE", 0, 0, e.getMessage(), null);
+        } finally {
+            if (container != null) {
+                containerPool.returnContainer(container);
+            }
+        }
+    }
+
+    // ---- standalone execution (pool disabled) ----
+
+    private JudgeResult executeStandalone(String language, String code, String image,
+                                           int timeLimitMs, List<String[]> testCases) {
         String workDirId = UUID.randomUUID().toString().substring(0, 8);
         Path workspace = Path.of(System.getProperty("java.io.tmpdir"), "oj-judge", workDirId);
 
         try {
             Files.createDirectories(workspace);
+            writeJudgeFiles(workspace, language, code, testCases);
 
-            // Write code file
-            String fileName = getFileName(language);
-            Path codeFile = workspace.resolve(fileName);
-            Files.writeString(codeFile, code);
-
-            // Write test case files
-            for (int i = 0; i < testCases.size(); i++) {
-                String[] tc = testCases.get(i);
-                Files.writeString(workspace.resolve(i + ".in"), tc[0]);
-                Files.writeString(workspace.resolve(i + ".out"), tc[1]);
-            }
-
-            // Write run script
-            Path runScript = workspace.resolve("run.sh");
-            Files.writeString(runScript, generateRunScript(language, testCases.size()));
-            runScript.toFile().setExecutable(true);
-
-            // Create and start container
             HostConfig hostConfig = HostConfig.newHostConfig()
                     .withCpuCount(cpuLimit)
                     .withMemory(parseMemory(memoryLimit))
@@ -76,7 +128,6 @@ public class SandboxService {
 
             dockerClient.startContainerCmd(container.getId()).exec();
 
-            // Wait with timeout
             try {
                 dockerClient.waitContainerCmd(container.getId())
                         .start()
@@ -86,19 +137,36 @@ public class SandboxService {
                 return buildResult(null, "TLE", 0, 0, "Time Limit Exceeded", null);
             }
 
-            // Read results
             JudgeResult result = parseResults(workspace, testCases.size());
             cleanupContainer(container.getId());
             return result;
 
         } catch (Exception e) {
-            log.error("Judge execution error", e);
+            log.error("Judge execution error (standalone)", e);
             return buildResult(null, "SE", 0, 0, e.getMessage(), null);
         } finally {
             try {
                 deleteDirectory(workspace.toFile());
             } catch (Exception ignored) {}
         }
+    }
+
+    // ---- shared helpers ----
+
+    private void writeJudgeFiles(Path workspace, String language, String code,
+                                  List<String[]> testCases) throws Exception {
+        String fileName = getFileName(language);
+        Files.writeString(workspace.resolve(fileName), code);
+
+        for (int i = 0; i < testCases.size(); i++) {
+            String[] tc = testCases.get(i);
+            Files.writeString(workspace.resolve(i + ".in"), tc[0]);
+            Files.writeString(workspace.resolve(i + ".out"), tc[1]);
+        }
+
+        Path runScript = workspace.resolve("run.sh");
+        Files.writeString(runScript, generateRunScript(language, testCases.size()));
+        runScript.toFile().setExecutable(true);
     }
 
     private String generateRunScript(String language, int caseCount) {
@@ -118,7 +186,7 @@ public class SandboxService {
         return sb.toString();
     }
 
-    private JudgeResult parseResults(Path workspace, int caseCount) throws IOException {
+    private JudgeResult parseResults(Path workspace, int caseCount) throws Exception {
         List<JudgeResult.CaseResult> details = new ArrayList<>();
         int maxTime = 0, maxMemory = 0;
         String finalVerdict = "AC";
@@ -141,13 +209,12 @@ public class SandboxService {
 
             int exitCode = Files.exists(exitFile) ?
                     Integer.parseInt(Files.readString(exitFile).trim()) : -1;
-            if (exitCode == 124 || exitCode == 137) {
+            if (exitCode == 124) {
                 cr.setVerdict("TLE");
                 finalVerdict = "TLE";
                 details.add(cr);
                 continue;
             }
-            // 137 = killed by OOM killer
             if (exitCode == 137) {
                 cr.setVerdict("MLE");
                 finalVerdict = "MLE";

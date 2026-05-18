@@ -44,3 +44,11 @@ judge:
     cpu-limit: 1
     memory-limit: 512m
     timeout-seconds: 10
+    pool:
+      enabled: true
+      min-size: 2
+      max-size: 5
+      borrow-timeout: 30s
+      idle-timeout: 300s
+      max-use-count: 100
+      health-check-interval: PT60S
