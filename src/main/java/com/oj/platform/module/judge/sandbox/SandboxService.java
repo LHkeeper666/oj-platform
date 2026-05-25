@@ -56,7 +56,7 @@ public class SandboxService {
             container = containerPool.borrow(language);
             Path workspace = containerPool.getWorkspace(container.getContainerId());
 
-            writeJudgeFiles(workspace, language, code, testCases);
+            writeJudgeFiles(workspace, language, code, testCases, timeLimitMs);
 
             ExecCreateCmdResponse exec = dockerClient.execCreateCmd(container.getContainerId())
                     .withCmd("/bin/sh", "/judge/run.sh")
@@ -66,26 +66,48 @@ public class SandboxService {
 
             ByteArrayOutputStream stdout = new ByteArrayOutputStream();
             ByteArrayOutputStream stderr = new ByteArrayOutputStream();
+            long execTimeoutMs = computeExecTimeout(timeLimitMs, testCases.size());
+            boolean execTimedOut = false;
             try {
                 dockerClient.execStartCmd(exec.getId())
                         .exec(new ExecStartResultCallback(stdout, stderr))
-                        .awaitCompletion(timeLimitMs + 5000, TimeUnit.MILLISECONDS);
+                        .awaitCompletion(execTimeoutMs, TimeUnit.MILLISECONDS);
             } catch (Exception e) {
-                // Timeout — kill leftover user processes, mark container unhealthy
+                execTimedOut = true;
                 try {
                     dockerClient.execCreateCmd(container.getContainerId())
                             .withCmd("/bin/sh", "-c", "kill -9 $(ps aux | awk '{print $2}' | tail -n +2) 2>/dev/null")
                             .exec();
                 } catch (Exception ignored) {}
-                container.markUnhealthy();
-                JudgeResult r = buildResult(null, "TLE", 0, 0, "Time Limit Exceeded", null);
-                r.setCompileOutput(stderr.toString());
-                return r;
             }
 
+            // Try to parse results from workspace regardless of exec outcome
             JudgeResult result = parseResults(workspace, testCases.size());
-            if (stderr.size() > 0) {
-                result.setCompileOutput(stderr.toString());
+
+            // Unify compile output from both workspace file and exec stderr
+            String compileErr = result.getCompileOutput();
+            if ((compileErr == null || compileErr.isEmpty()) && stderr.size() > 0) {
+                compileErr = stderr.toString();
+            }
+
+            // Compilation error: we have compiler output and no test case passed
+            boolean allRE = result.getDetails().stream()
+                    .allMatch(cr -> "RE".equals(cr.getVerdict()));
+            if (compileErr != null && !compileErr.isEmpty() && allRE) {
+                result.setVerdict("CE");
+                result.setCompileOutput(compileErr);
+            }
+
+            // Exec-level timeout: no test produced any result at all
+            if (execTimedOut && result.getDetails().stream()
+                    .allMatch(cr -> "RE".equals(cr.getVerdict()))
+                    && result.getDetails().stream()
+                    .allMatch(cr -> cr.getTimeUsed() == null || cr.getTimeUsed() == 0)) {
+                result.setVerdict("TLE");
+                result.setErrorMsg("Time Limit Exceeded");
+                if (result.getCompileOutput() == null && stderr.size() > 0) {
+                    result.setCompileOutput(stderr.toString());
+                }
             }
             return result;
 
@@ -94,7 +116,9 @@ public class SandboxService {
             return buildResult(null, "SE", 0, 0, e.getMessage(), null);
         } finally {
             if (container != null) {
-                containerPool.returnContainer(container);
+                try {
+                    containerPool.returnContainer(container);
+                } catch (Exception ignored) {}
             }
         }
     }
@@ -108,7 +132,7 @@ public class SandboxService {
 
         try {
             Files.createDirectories(workspace);
-            writeJudgeFiles(workspace, language, code, testCases);
+            writeJudgeFiles(workspace, language, code, testCases, timeLimitMs);
 
             HostConfig hostConfig = HostConfig.newHostConfig()
                     .withCpuCount(cpuLimit)
@@ -128,16 +152,22 @@ public class SandboxService {
 
             dockerClient.startContainerCmd(container.getId()).exec();
 
+            long execTimeoutMs = computeExecTimeout(timeLimitMs, testCases.size());
+            boolean timedOut = false;
             try {
                 dockerClient.waitContainerCmd(container.getId())
                         .start()
-                        .awaitCompletion(timeLimitMs + 5000, TimeUnit.MILLISECONDS);
+                        .awaitCompletion(execTimeoutMs, TimeUnit.MILLISECONDS);
             } catch (Exception e) {
+                timedOut = true;
                 dockerClient.killContainerCmd(container.getId()).exec();
-                return buildResult(null, "TLE", 0, 0, "Time Limit Exceeded", null);
             }
 
             JudgeResult result = parseResults(workspace, testCases.size());
+            if (timedOut && "AC".equals(result.getVerdict()) && result.getDetails().isEmpty()) {
+                result.setVerdict("TLE");
+                result.setErrorMsg("Time Limit Exceeded");
+            }
             cleanupContainer(container.getId());
             return result;
 
@@ -154,7 +184,7 @@ public class SandboxService {
     // ---- shared helpers ----
 
     private void writeJudgeFiles(Path workspace, String language, String code,
-                                  List<String[]> testCases) throws Exception {
+                                  List<String[]> testCases, int timeLimitMs) throws Exception {
         String fileName = getFileName(language);
         Files.writeString(workspace.resolve(fileName), code);
 
@@ -165,31 +195,44 @@ public class SandboxService {
         }
 
         Path runScript = workspace.resolve("run.sh");
-        Files.writeString(runScript, generateRunScript(language, testCases.size()));
+        Files.writeString(runScript, generateRunScript(language, testCases.size(), timeLimitMs));
         runScript.toFile().setExecutable(true);
     }
 
-    private String generateRunScript(String language, int caseCount) {
-        StringBuilder sb = new StringBuilder("#!/bin/sh\nset -e\n");
-        switch (language.toUpperCase()) {
-            case "PYTHON" -> sb.append("for i in $(seq 0 ").append(caseCount - 1)
-                    .append("); do\n  python main.py < $i.in > $i.actual 2> $i.err\n  echo $? > $i.exit\ndone\n");
-            case "CPP", "C" -> sb.append("g++ -O2 -std=c++17 main.cpp -o main 2>compile.err || "
-                    + "(cat compile.err >&2 && exit 1)\n")
-                    .append("for i in $(seq 0 ").append(caseCount - 1)
-                    .append("); do\n  timeout ").append("10 ./main < $i.in > $i.actual 2> $i.err; echo $? > $i.exit\ndone\n");
-            case "JAVA" -> sb.append("javac Main.java 2>compile.err || (cat compile.err >&2 && exit 1)\n")
-                    .append("for i in $(seq 0 ").append(caseCount - 1)
-                    .append("); do\n  timeout 10 java Main < $i.in > $i.actual 2> $i.err; echo $? > $i.exit\ndone\n");
+    private static final String SCRIPT_HEADER = "#!/bin/sh\n";
+    private static final String SCRIPT_LOOP_START = "for i in $(seq 0 {END}); do\n";
+    private static final String SCRIPT_BODY = "  /usr/bin/time -o $i.res -f \"%e\\n%M\" timeout {TIMEOUT} ";
+    private static final String SCRIPT_LOOP_END = " < $i.in > $i.actual 2> $i.err\n  echo $? > $i.exit\ndone\n";
+    private static final String SCRIPT_COMPILE_C = "g++ -O2 -std=c++17 main.cpp -o main 2>compile.err || (cat compile.err >&2 2>/dev/null; exit 1)\n";
+    private static final String SCRIPT_COMPILE_JAVA = "javac Main.java 2>compile.err || (cat compile.err >&2 2>/dev/null; exit 1)\n";
+
+    private String generateRunScript(String language, int caseCount, int timeLimitMs) {
+        int timeoutSec = Math.max(1, (timeLimitMs + 999) / 1000) + 2;
+        String end = String.valueOf(caseCount - 1);
+        String timeout = String.valueOf(timeoutSec);
+        String loop = SCRIPT_LOOP_START.replace("{END}", end)
+                + SCRIPT_BODY.replace("{TIMEOUT}", timeout);
+
+        return switch (language.toUpperCase()) {
+            case "PYTHON" -> SCRIPT_HEADER + loop + "python main.py" + SCRIPT_LOOP_END;
+            case "CPP", "C" -> SCRIPT_HEADER + SCRIPT_COMPILE_C + loop + "./main" + SCRIPT_LOOP_END;
+            case "JAVA" -> SCRIPT_HEADER + SCRIPT_COMPILE_JAVA + loop + "java Main" + SCRIPT_LOOP_END;
             default -> throw new IllegalArgumentException("Unsupported language: " + language);
-        }
-        return sb.toString();
+        };
     }
 
     private JudgeResult parseResults(Path workspace, int caseCount) throws Exception {
+        // Check for compilation error
+        Path compileErrFile = workspace.resolve("compile.err");
+        String compileOutput = null;
+        if (Files.exists(compileErrFile) && Files.size(compileErrFile) > 0) {
+            compileOutput = Files.readString(compileErrFile);
+        }
+
         List<JudgeResult.CaseResult> details = new ArrayList<>();
         int maxTime = 0, maxMemory = 0;
         String finalVerdict = "AC";
+        boolean anyTestRun = false;
 
         for (int i = 0; i < caseCount; i++) {
             JudgeResult.CaseResult cr = new JudgeResult.CaseResult();
@@ -199,28 +242,64 @@ public class SandboxService {
             Path expectedFile = workspace.resolve(i + ".out");
             Path errFile = workspace.resolve(i + ".err");
             Path exitFile = workspace.resolve(i + ".exit");
+            Path resFile = workspace.resolve(i + ".res");
 
-            if (!Files.exists(actualFile)) {
-                cr.setVerdict("RE");
-                finalVerdict = "RE";
-                details.add(cr);
-                continue;
+            int timeMs = 0;
+            int memoryKb = 0;
+            if (Files.exists(resFile) && Files.size(resFile) > 0) {
+                boolean timeParsed = false;
+                for (String line : Files.readString(resFile).split("\n")) {
+                    String t = line.trim();
+                    if (t.isEmpty()) continue;
+                    try {
+                        if (!timeParsed) {
+                            timeMs = (int) (Double.parseDouble(t) * 1000);
+                            timeParsed = true;
+                        } else {
+                            memoryKb = Integer.parseInt(t);
+                            break;
+                        }
+                    } catch (NumberFormatException ignored) {
+                        // skip non-numeric lines (e.g., Docker error messages)
+                    }
+                }
             }
 
-            int exitCode = Files.exists(exitFile) ?
-                    Integer.parseInt(Files.readString(exitFile).trim()) : -1;
+            int exitCode = -1;
+            if (Files.exists(exitFile)) {
+                try {
+                    exitCode = Integer.parseInt(Files.readString(exitFile).trim());
+                } catch (NumberFormatException e) {
+                    log.warn("Invalid .exit content for case {}: {}", i, Files.readString(exitFile));
+                }
+            }
+
             if (exitCode == 124) {
                 cr.setVerdict("TLE");
+                cr.setTimeUsed(timeMs);
+                cr.setMemoryUsed(memoryKb);
                 finalVerdict = "TLE";
                 details.add(cr);
                 continue;
             }
             if (exitCode == 137) {
                 cr.setVerdict("MLE");
+                cr.setTimeUsed(timeMs);
+                cr.setMemoryUsed(memoryKb);
                 finalVerdict = "MLE";
                 details.add(cr);
                 continue;
             }
+
+            if (!Files.exists(actualFile)) {
+                cr.setVerdict("RE");
+                cr.setTimeUsed(timeMs);
+                cr.setMemoryUsed(memoryKb);
+                finalVerdict = finalVerdict.equals("AC") ? "RE" : finalVerdict;
+                details.add(cr);
+                continue;
+            }
+            anyTestRun = true;
 
             String actual = Files.readString(actualFile).trim().replaceAll("\\s+$", "");
             String expected = Files.readString(expectedFile).trim().replaceAll("\\s+$", "");
@@ -235,12 +314,18 @@ public class SandboxService {
                 finalVerdict = finalVerdict.equals("AC") ? "RE" : finalVerdict;
             }
 
-            cr.setTimeUsed(0);
-            cr.setMemoryUsed(0);
+            cr.setTimeUsed(timeMs);
+            cr.setMemoryUsed(memoryKb);
+            maxTime = Math.max(maxTime, timeMs);
+            maxMemory = Math.max(maxMemory, memoryKb);
             details.add(cr);
         }
 
-        return buildResult(details, finalVerdict, maxTime, maxMemory, null, null);
+        if (compileOutput != null && !anyTestRun) {
+            finalVerdict = "CE";
+        }
+
+        return buildResult(details, finalVerdict, maxTime, maxMemory, null, compileOutput);
     }
 
     private String getFileName(String language) {
@@ -269,6 +354,11 @@ public class SandboxService {
         try {
             dockerClient.removeContainerCmd(containerId).withForce(true).exec();
         } catch (Exception ignored) {}
+    }
+
+    private long computeExecTimeout(int timeLimitMs, int caseCount) {
+        int timeoutSec = Math.max(1, (timeLimitMs + 999) / 1000) + 2;
+        return Math.max(timeLimitMs + 5000L, (long) timeoutSec * caseCount * 1000L + 30000L);
     }
 
     private long parseMemory(String mem) {

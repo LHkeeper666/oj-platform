@@ -15,5 +15,7 @@ public class SubmissionResp {
     private Integer timeUsed;
     private Integer memoryUsed;
     private String errorMsg;
+    private String compileOutput;
+    private String judgeDetail;
     private LocalDateTime createdAt;
 }

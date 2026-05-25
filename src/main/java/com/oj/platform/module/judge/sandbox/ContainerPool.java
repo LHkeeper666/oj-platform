@@ -46,6 +46,9 @@ public class ContainerPool {
     @Value("${judge.docker.pool.max-use-count:100}")
     private int maxUseCount;
 
+    @Value("${judge.docker.sandbox-image:oj-sandbox:latest}")
+    private String sandboxImage;
+
     private final DockerClient dockerClient;
     private final Map<String, BlockingQueue<PooledContainer>> pools = new ConcurrentHashMap<>();
     private final Map<String, PooledContainer> allContainers = new ConcurrentHashMap<>();
@@ -286,12 +289,7 @@ public class ContainerPool {
     }
 
     private String getDockerImage(String language) {
-        return switch (language.toUpperCase()) {
-            case "PYTHON" -> "python:3.11-alpine";
-            case "CPP", "C" -> "gcc:latest";
-            case "JAVA" -> "openjdk:17-alpine";
-            default -> throw new IllegalArgumentException("Unsupported language: " + language);
-        };
+        return sandboxImage;
     }
 
     private long parseMemory(String mem) {

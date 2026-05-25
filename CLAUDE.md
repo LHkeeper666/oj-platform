@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 # 启动基础设施（MySQL、Redis、RabbitMQ、MinIO）
-docker-compose up -d
+cd docker-env && docker-compose up -d
 
 # 构建并运行（默认使用 dev profile）
 mvn spring-boot:run

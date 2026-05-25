@@ -23,5 +23,6 @@ public class Submission {
     private Integer memoryUsed;
     private String errorMsg;
     private String judgeDetail;
+    private String compileOutput;
     private LocalDateTime createdAt;
 }

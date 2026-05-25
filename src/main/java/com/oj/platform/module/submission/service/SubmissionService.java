@@ -82,6 +82,8 @@ public class SubmissionService extends ServiceImpl<SubmissionMapper, Submission>
             resp.setTimeUsed(s.getTimeUsed());
             resp.setMemoryUsed(s.getMemoryUsed());
             resp.setErrorMsg(s.getErrorMsg());
+            resp.setCompileOutput(s.getCompileOutput());
+            resp.setJudgeDetail(s.getJudgeDetail());
             resp.setCreatedAt(s.getCreatedAt());
             return resp;
         }).toList();
@@ -107,6 +109,8 @@ public class SubmissionService extends ServiceImpl<SubmissionMapper, Submission>
         resp.setTimeUsed(s.getTimeUsed());
         resp.setMemoryUsed(s.getMemoryUsed());
         resp.setErrorMsg(s.getErrorMsg());
+        resp.setCompileOutput(s.getCompileOutput());
+        resp.setJudgeDetail(s.getJudgeDetail());
         resp.setCreatedAt(s.getCreatedAt());
         return resp;
     }

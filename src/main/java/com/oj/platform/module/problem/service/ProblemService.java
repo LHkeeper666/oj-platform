@@ -8,14 +8,26 @@ import com.oj.platform.common.exception.BusinessException;
 import com.oj.platform.module.problem.dto.ProblemDetailResp;
 import com.oj.platform.module.problem.dto.ProblemListReq;
 import com.oj.platform.module.problem.dto.ProblemSaveReq;
+import com.oj.platform.module.problem.dto.TestCaseResp;
+import com.oj.platform.module.problem.dto.TestCaseUploadReq;
 import com.oj.platform.module.problem.entity.*;
 import com.oj.platform.module.problem.mapper.*;
+import io.minio.BucketExistsArgs;
+import io.minio.MakeBucketArgs;
+import io.minio.MinioClient;
+import io.minio.PutObjectArgs;
+import io.minio.RemoveObjectArgs;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class ProblemService extends ServiceImpl<ProblemMapper, Problem> {
@@ -23,6 +35,10 @@ public class ProblemService extends ServiceImpl<ProblemMapper, Problem> {
     private final ProblemTagMapper problemTagMapper;
     private final ProblemTagRelMapper problemTagRelMapper;
     private final TestCaseMapper testCaseMapper;
+    private final MinioClient minioClient;
+
+    @Value("${minio.bucket:test-cases}")
+    private String bucket;
 
     @Transactional
     public Long createProblem(Long creatorId, ProblemSaveReq req) {
@@ -136,5 +152,106 @@ public class ProblemService extends ServiceImpl<ProblemMapper, Problem> {
         }
 
         return resp;
+    }
+
+    // ---- test case management ----
+
+    @Transactional
+    public void uploadTestCases(Long problemId, TestCaseUploadReq req) {
+        if (getById(problemId) == null) {
+            throw new BusinessException(404, "题目不存在");
+        }
+        ensureBucket();
+
+        int baseOrder = getMaxSortOrder(problemId) + 1;
+        for (int i = 0; i < req.getTestCases().size(); i++) {
+            TestCaseUploadReq.TestCaseItem item = req.getTestCases().get(i);
+            int order = item.getSortOrder() != null ? item.getSortOrder() : baseOrder + i;
+
+            String inputPath = problemId + "/input/" + order + ".in";
+            String outputPath = problemId + "/output/" + order + ".out";
+
+            try {
+                minioClient.putObject(PutObjectArgs.builder()
+                        .bucket(bucket)
+                        .object(inputPath)
+                        .stream(new ByteArrayInputStream(item.getInput().getBytes(StandardCharsets.UTF_8)),
+                                item.getInput().getBytes(StandardCharsets.UTF_8).length, -1)
+                        .contentType("text/plain")
+                        .build());
+
+                minioClient.putObject(PutObjectArgs.builder()
+                        .bucket(bucket)
+                        .object(outputPath)
+                        .stream(new ByteArrayInputStream(item.getOutput().getBytes(StandardCharsets.UTF_8)),
+                                item.getOutput().getBytes(StandardCharsets.UTF_8).length, -1)
+                        .contentType("text/plain")
+                        .build());
+            } catch (Exception e) {
+                throw new BusinessException(500, "上传测试用例文件失败: " + e.getMessage());
+            }
+
+            TestCase tc = new TestCase();
+            tc.setProblemId(problemId);
+            tc.setInputPath(inputPath);
+            tc.setOutputPath(outputPath);
+            tc.setIsSample(item.getIsSample() != null && item.getIsSample() ? 1 : 0);
+            tc.setSortOrder(order);
+            testCaseMapper.insert(tc);
+        }
+    }
+
+    @Transactional
+    public void deleteTestCases(Long problemId) {
+        List<TestCase> cases = testCaseMapper.selectList(
+                new LambdaQueryWrapper<TestCase>().eq(TestCase::getProblemId, problemId));
+        for (TestCase tc : cases) {
+            try {
+                minioClient.removeObject(RemoveObjectArgs.builder()
+                        .bucket(bucket).object(tc.getInputPath()).build());
+                minioClient.removeObject(RemoveObjectArgs.builder()
+                        .bucket(bucket).object(tc.getOutputPath()).build());
+            } catch (Exception e) {
+                log.warn("Failed to delete MinIO object for test case {}", tc.getId(), e);
+            }
+        }
+        testCaseMapper.delete(new LambdaQueryWrapper<TestCase>().eq(TestCase::getProblemId, problemId));
+    }
+
+    public List<TestCaseResp> listTestCases(Long problemId) {
+        List<TestCase> cases = testCaseMapper.selectList(
+                new LambdaQueryWrapper<TestCase>()
+                        .eq(TestCase::getProblemId, problemId)
+                        .orderByAsc(TestCase::getSortOrder));
+        return cases.stream().map(tc -> {
+            TestCaseResp r = new TestCaseResp();
+            r.setId(tc.getId());
+            r.setProblemId(tc.getProblemId());
+            r.setInputPath(tc.getInputPath());
+            r.setOutputPath(tc.getOutputPath());
+            r.setIsSample(tc.getIsSample() == 1);
+            r.setSortOrder(tc.getSortOrder());
+            return r;
+        }).toList();
+    }
+
+    private int getMaxSortOrder(Long problemId) {
+        List<TestCase> cases = testCaseMapper.selectList(
+                new LambdaQueryWrapper<TestCase>()
+                        .eq(TestCase::getProblemId, problemId)
+                        .orderByDesc(TestCase::getSortOrder)
+                        .last("LIMIT 1"));
+        return cases.isEmpty() ? -1 : cases.get(0).getSortOrder();
+    }
+
+    private void ensureBucket() {
+        try {
+            boolean exists = minioClient.bucketExists(BucketExistsArgs.builder().bucket(bucket).build());
+            if (!exists) {
+                minioClient.makeBucket(MakeBucketArgs.builder().bucket(bucket).build());
+            }
+        } catch (Exception e) {
+            throw new BusinessException(500, "MinIO 存储初始化失败: " + e.getMessage());
+        }
     }
 }

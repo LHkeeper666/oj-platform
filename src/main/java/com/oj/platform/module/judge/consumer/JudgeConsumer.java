@@ -18,6 +18,7 @@ import io.minio.MinioClient;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Component;
 
@@ -37,6 +38,9 @@ public class JudgeConsumer {
     private final TestCaseMapper testCaseMapper;
     @Lazy
     private final SandboxService sandboxService;
+    @Value("${judge.docker.sandbox-image:oj-sandbox:latest}")
+    private String sandboxImage;
+
     private final MinioClient minioClient;
     private final ObjectMapper objectMapper;
 
@@ -56,7 +60,7 @@ public class JudgeConsumer {
         // Get problem info
         Problem problem = problemMapper.selectById(task.getProblemId());
         if (problem == null) {
-            updateSubmission(task.getSubmissionId(), "SE", 0, 0, "Problem not found", null);
+            updateSubmission(task.getSubmissionId(), "SE", 0, 0, "Problem not found", null, null);
             return;
         }
 
@@ -67,7 +71,7 @@ public class JudgeConsumer {
                         .orderByAsc(TestCase::getSortOrder));
 
         if (testCases.isEmpty()) {
-            updateSubmission(task.getSubmissionId(), "SE", 0, 0, "No test cases", null);
+            updateSubmission(task.getSubmissionId(), "SE", 0, 0, "No test cases", null, null);
             return;
         }
 
@@ -81,7 +85,7 @@ public class JudgeConsumer {
             }
         } catch (Exception e) {
             log.error("Failed to read test cases", e);
-            updateSubmission(task.getSubmissionId(), "SE", 0, 0, "Failed to read test cases", null);
+            updateSubmission(task.getSubmissionId(), "SE", 0, 0, "Failed to read test cases", null, null);
             return;
         }
 
@@ -96,11 +100,12 @@ public class JudgeConsumer {
         try {
             updateSubmission(task.getSubmissionId(), result.getVerdict(),
                     result.getTimeUsed(), result.getMemoryUsed(),
-                    result.getErrorMsg(), objectMapper.writeValueAsString(result.getDetails()));
+                    result.getErrorMsg(), objectMapper.writeValueAsString(result.getDetails()),
+                    result.getCompileOutput());
         } catch (JsonProcessingException e) {
             updateSubmission(task.getSubmissionId(), result.getVerdict(),
                     result.getTimeUsed(), result.getMemoryUsed(),
-                    result.getErrorMsg(), null);
+                    result.getErrorMsg(), null, result.getCompileOutput());
         }
     }
 
@@ -112,7 +117,8 @@ public class JudgeConsumer {
     }
 
     private void updateSubmission(Long submissionId, String verdict,
-                                   int time, int memory, String error, String detail) {
+                                   int time, int memory, String error,
+                                   String detail, String compileOutput) {
         Submission s = new Submission();
         s.setId(submissionId);
         s.setVerdict(verdict);
@@ -120,15 +126,11 @@ public class JudgeConsumer {
         s.setMemoryUsed(memory);
         s.setErrorMsg(error);
         s.setJudgeDetail(detail);
+        s.setCompileOutput(compileOutput);
         submissionMapper.updateById(s);
     }
 
     private String getDockerImage(String language) {
-        return switch (language.toUpperCase()) {
-            case "PYTHON" -> "python:3.11-alpine";
-            case "CPP", "C" -> "gcc:latest";
-            case "JAVA" -> "openjdk:17-alpine";
-            default -> throw new IllegalArgumentException("Unsupported language: " + language);
-        };
+        return sandboxImage;
     }
 }

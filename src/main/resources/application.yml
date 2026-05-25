@@ -41,6 +41,7 @@ jwt:
 judge:
   workspace: ./judge-workspace
   docker:
+    sandbox-image: oj-sandbox:latest
     cpu-limit: 1
     memory-limit: 512m
     timeout-seconds: 10
